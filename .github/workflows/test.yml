@@ -1,0 +1,104 @@
+name: Redroid on GitHub Hosted Runner
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  redroid-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: System info
+        run: |
+          echo "=== Kernel ==="
+          uname -a
+          echo "=== Ubuntu version ==="
+          lsb_release -a 2>/dev/null
+          echo "=== Docker ==="
+          docker --version
+          echo "=== Existing binder/ashmem ==="
+          lsmod | grep -E 'binder|ashmem' || echo "No modules loaded"
+          ls -la /dev/binder* /dev/ashmem* 2>/dev/null || echo "No devices"
+
+      - name: Install binder kernel modules
+        run: |
+          echo "=== Installing linux-modules-extra ==="
+          sudo apt-get update -qq
+          sudo apt-get install -y linux-modules-extra-$(uname -r) 2>&1 || echo "WARN: linux-modules-extra not available"
+
+          echo "=== Loading binder_linux ==="
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>&1 || echo "WARN: binder_linux failed"
+
+          echo "=== Loading ashmem_linux ==="
+          sudo modprobe ashmem_linux 2>&1 || echo "WARN: ashmem_linux failed (may be removed in 5.18+)"
+
+          echo "=== Check modules ==="
+          lsmod | grep -E 'binder|ashmem' || echo "No modules loaded"
+          echo "=== Check devices ==="
+          ls -la /dev/binder* /dev/ashmem* 2>/dev/null || echo "No devices"
+          echo "=== Check binderfs ==="
+          mount | grep binder || echo "No binderfs"
+
+      - name: Start Redroid
+        run: |
+          docker run -itd --privileged \
+            --name redroid \
+            -p 5555:5555 \
+            redroid/redroid:11.0.0-latest \
+            ro.product.model=SM-T970 \
+            ro.product.brand=Samsung \
+            ro.build.characteristics=tablet
+
+          echo "Waiting 30s for boot..."
+          sleep 30
+
+          echo "=== Container status ==="
+          docker ps -a --filter name=redroid
+          echo "=== Container logs ==="
+          docker logs redroid 2>&1 | tail -30
+
+      - name: Wait for boot
+        run: |
+          timeout 90 bash -c '
+            while true; do
+              BOOTED=$(docker exec redroid getprop sys.boot_completed 2>/dev/null || echo "")
+              if [[ "$BOOTED" == "1" ]]; then
+                echo "Boot completed!"
+                break
+              fi
+              echo "Waiting... (boot_completed=$BOOTED)"
+              sleep 5
+            done
+          ' || {
+            echo "::warning::Boot timed out"
+            echo "=== Container logs ==="
+            docker logs redroid 2>&1 | tail -50
+            echo "=== Container inspect ==="
+            docker inspect redroid --format '{{.State.Status}} exit={{.State.ExitCode}}'
+            exit 1
+          }
+
+      - name: Verify properties
+        run: |
+          echo "ro.product.model = $(docker exec redroid getprop ro.product.model)"
+          echo "ro.product.brand = $(docker exec redroid getprop ro.product.brand)"
+          echo "ro.build.characteristics = $(docker exec redroid getprop ro.build.characteristics)"
+          echo "=== Package manager ==="
+          docker exec redroid pm list packages 2>/dev/null | wc -l || echo "pm not ready"
+
+      - name: Test ADB connection
+        run: |
+          sudo apt-get install -y adb 2>/dev/null || true
+          adb connect localhost:5555
+          sleep 3
+          adb devices
+          adb -s localhost:5555 shell getprop ro.product.model
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker stop redroid 2>/dev/null || true
+          docker rm redroid 2>/dev/null || true
